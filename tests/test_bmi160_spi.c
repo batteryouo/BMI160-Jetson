@@ -22,6 +22,7 @@ static int short_transfer;
 static int fail_configuration;
 static int ignore_power;
 static int corrupt_config;
+static int invalid_accel_write;
 static int closed;
 static uint8_t chip_id;
 static uint8_t device_error;
@@ -50,6 +51,8 @@ static void reset_fixture(void) {
   fail_configuration = 0;
   ignore_power = 0;
   corrupt_config = 0;
+  invalid_accel_write = 0;
+  trace_spi = 0;
   closed = 0;
   chip_id = 0xd1;
   device_error = 0;
@@ -134,6 +137,9 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
     if (corrupt_config && reg == 0x40 && message->len == 5) {
       rx[1] ^= 1;
     }
+    if (reg <= 0x02 && (unsigned int)reg + message->len - 1 > 0x02) {
+      registers[0x02] &= 0x01;
+    }
     if (reg == 0x0c) {
       registers[0x1b] = 0;
     }
@@ -145,6 +151,9 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
       reset_ms = elapsed_ms;
       reset_registers();
     } else if (reg == 0x7e && tx[1] == 0x11) {
+      if ((registers[0x40] & 0x0f) == 0) {
+        registers[0x02] = 0x02;
+      }
       if (!ignore_power) {
         accel_ready_ms = elapsed_ms + 5;
       }
@@ -154,6 +163,9 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
       }
     } else {
       registers[reg] = tx[1];
+      if (invalid_accel_write && reg == 0x40) {
+        registers[reg] &= 0xf0;
+      }
     }
   }
   return (int)message->len;
@@ -166,6 +178,10 @@ int main(void) {
   CHECK(example_main(3, probe_args) == EXIT_SUCCESS);
   CHECK(resets == 0 && selections == 1 && writes == 0 && closed == 1);
   CHECK(spi_fd == -1);
+  reset_fixture();
+  char *trace_args[] = {"bmi160_spi", "/dev/fake-spi", "--probe", "--trace"};
+  CHECK(example_main(4, trace_args) == EXIT_SUCCESS);
+  CHECK(resets == 0 && selections == 1 && writes == 0 && closed == 1);
   reset_fixture();
   chip_id = 0xff;
   reset_registers();
@@ -209,6 +225,11 @@ int main(void) {
   reset_fixture();
   ignore_power = 1;
   CHECK(init_sensor(&sensor) == BMI160_E_INVALID_CONFIG);
+  reset_fixture();
+  invalid_accel_write = 1;
+  CHECK(init_sensor(&sensor) == BMI160_E_ACCEL_ODR_BW_INVALID);
+  CHECK(registers[0x40] == 0x20);
+  CHECK(registers[0x02] == 0);
   reset_fixture();
   corrupt_config = 1;
   CHECK(init_sensor(&sensor) == BMI160_E_INVALID_CONFIG);

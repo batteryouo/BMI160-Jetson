@@ -144,6 +144,22 @@ power, CS, and MISO connection; neither value alone identifies the cause. Confir
 the module model and pin labels before changing wiring. A valid ID confirms chip
 identification but does not verify all sensor configuration or sample acquisition.
 
+To diagnose a failure after chip identification, append `--trace`:
+
+```sh
+sudo ./build/bmi160_spi /dev/spidev0.0 1 --trace
+```
+
+The trace writes each successful initialization SPI transaction's transmitted and
+received bytes to standard error, including the register address byte. It stops
+after successful initialization to avoid logging every data-ready poll and sample.
+It also works with `--probe`. A configuration failure prints the register readback
+while retaining the original error result. Trace the first ERR_REG read: the
+driver reads it before returning the error and reading the register clears flags.
+`-6` is Bosch's accelerometer ODR/bandwidth error, derived from ERR_REG's error
+code field. The requested ACC_CONF value `0x28` is the valid 100 Hz normal-filter
+setting; this error alone does not establish why the device reported it.
+
 ## Third-party licensing and distribution
 
 Bosch SensorAPI uses BSD-3-Clause. Keep its source headers and complete

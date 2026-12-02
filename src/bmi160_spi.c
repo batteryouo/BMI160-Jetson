@@ -17,6 +17,7 @@
 
 /* The upstream callbacks have no context pointer; this example owns one device. */
 static int spi_fd = -1;
+static int trace_spi;
 
 static void delay_ms(uint32_t milliseconds) {
   struct timespec delay = {
@@ -78,6 +79,17 @@ static int8_t transfer(uint8_t reg, uint8_t *data, uint16_t length, int reading)
     fprintf(stderr, "Incomplete SPI transfer: %d of %u bytes\n", transferred, message.len);
     return BMI160_E_COM_FAIL;
   }
+  if (trace_spi) {
+    fprintf(stderr, "SPI TX:");
+    for (uint32_t i = 0; i < message.len; ++i) {
+      fprintf(stderr, " %02x", tx[i]);
+    }
+    fprintf(stderr, " | RX:");
+    for (uint32_t i = 0; i < message.len; ++i) {
+      fprintf(stderr, " %02x", rx[i]);
+    }
+    fputc('\n', stderr);
+  }
   if (reading) {
     /* BMI160 returns data immediately after the address; no extra dummy byte. */
     memcpy(data, rx + 1, length);
@@ -131,6 +143,7 @@ static int8_t init_sensor(struct bmi160_dev *sensor) {
   delay_ms(10);
   int8_t result = bmi160_init(sensor);
   if (result != BMI160_OK) {
+    fprintf(stderr, "Initialization stage failed: chip identification or soft reset\n");
     return result;
   }
   sensor->accel_cfg.odr = BMI160_ACCEL_ODR_100HZ;
@@ -143,6 +156,16 @@ static int8_t init_sensor(struct bmi160_dev *sensor) {
   sensor->gyro_cfg.power = BMI160_GYRO_NORMAL_MODE;
   result = bmi160_set_sens_conf(sensor);
   if (result != BMI160_OK) {
+    fprintf(stderr, "Initialization stage failed: sensor configuration\n");
+    uint8_t config[4];
+    int8_t read_result = bmi160_get_regs(BMI160_ACCEL_CONFIG_ADDR, config, sizeof(config), sensor);
+    if (read_result == BMI160_OK) {
+      fprintf(stderr, "Configuration readback: ACC_CONF=0x%02x ACC_RANGE=0x%02x "
+              "GYR_CONF=0x%02x GYR_RANGE=0x%02x (expected 28 03 28 00)\n",
+              config[0], config[1], config[2], config[3]);
+    } else {
+      fprintf(stderr, "Configuration diagnostic read failed: %d\n", read_result);
+    }
     return result;
   }
   uint8_t state[2];
@@ -186,8 +209,12 @@ static int wait_for_data(const struct bmi160_dev *sensor) {
 
 int main(int argc, char **argv) {
   unsigned long samples = 100;
+  trace_spi = argc > 2 && strcmp(argv[argc - 1], "--trace") == 0;
+  if (trace_spi) {
+    --argc;
+  }
   if (argc < 2 || argc > 3) {
-    fprintf(stderr, "Usage: %s /dev/spidevB.C [samples: 1..1000000 | --probe]\n", argv[0]);
+    fprintf(stderr, "Usage: %s /dev/spidevB.C [samples: 1..1000000 | --probe] [--trace]\n", argv[0]);
     return EXIT_FAILURE;
   }
   int probe_only = argc == 3 && strcmp(argv[2], "--probe") == 0;
@@ -216,6 +243,7 @@ int main(int argc, char **argv) {
             result, sensor.chip_id, BMI160_CHIP_ID);
     goto done;
   }
+  trace_spi = 0;
   fprintf(stderr, "BMI160 0x%02x: SPI mode 0, 1 MHz; 100 Hz, +/-2 g, +/-2000 dps\n", sensor.chip_id);
   puts("sample,ax_raw,ay_raw,az_raw,gx_raw,gy_raw,gz_raw,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps");
   for (unsigned long sample = 0; sample < samples; ++sample) {
