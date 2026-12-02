@@ -92,7 +92,9 @@ The default configuration is four-wire SPI mode 0, 8-bit words, MSB first, and a
 +/-2 g and +/-2000 degrees/s.
 
 `init_sensor()` waits for power-up, then uses Bosch's `bmi160_init()` to select SPI,
-verify CHIP_ID `0xd1`, soft-reset, and select SPI again. It configures both sensors
+verify CHIP_ID `0xd1`, soft-reset, and select SPI again. It then polls until ACC_CONF
+and ACC_RANGE read their reset values `28 03`, reselecting SPI between attempts and
+giving up after 50 unsuccessful checks. It configures both sensors
 in normal mode through `bmi160_set_sens_conf()`, including the driver's startup
 delays, then checks ERR_REG, PMU_STATUS, and configuration readback. The sample loop
 waits for both data-ready flags with a bounded polling loop and reads six axes in
@@ -120,7 +122,8 @@ Register/protocol details: Bosch [BMI160 datasheet](https://www.bosch-sensortec.
 ## Validation
 
 CTest uses a simulated SPI device through wrapped Linux system calls. It checks
-chip identification, reset and SPI reselection, startup waits, configuration
+chip identification, reset and SPI reselection, startup waits, waiting for reset
+defaults when the sensor settles slowly or never, configuration
 readback, byte framing, signed sample decoding, timeouts, and transport/configuration
 failures. Run it on Linux or WSL; it does not require an IMU. These checks do not
 verify Jetson pinmux, electrical timing, or physical hardware.
@@ -143,6 +146,38 @@ Repeated `0x00` or `0xff` is a clue to investigate the bus, pin configuration,
 power, CS, and MISO connection; neither value alone identifies the cause. Confirm
 the module model and pin labels before changing wiring. A valid ID confirms chip
 identification but does not verify all sensor configuration or sample acquisition.
+With no device driving MISO, pull-downs can produce `0x00` and pull-ups can produce
+`0xff`; the actual idle level depends on the carrier, pin configuration, and module.
+
+### Breakout pull-up resistors on the SPI lines
+
+Some "GY-BMI160" breakouts fit 3.9 kOhm (`392`) pull-ups from 3.3 V to SCL, SDA,
+CS, and SA0. Check the actual module; board color does not identify its circuit.
+On the tested module, removing these four resistors restored Jetson CHIP_ID reads
+to `0xd1`, although the unmodified module already worked with an STM32. This
+supports a load-dependent interface problem. Auto-direction level shifters can
+be sensitive to external pull-ups, but that mechanism has not been confirmed
+against the carrier schematic.
+
+To check a breakout for this problem:
+
+- With the module unpowered and disconnected from the Jetson, measure the
+  resistance from its 3.3 V pin to SCL, SDA, CS, and SA0. A reading of a few kOhm
+  can indicate a pull-up; confirm it against the board traces or schematic.
+  Other connected circuits can change the measured resistance, and a powered
+  circuit makes the reading invalid.
+- Reconnect and power the module, then ground a logic analyzer to the Jetson.
+  Capture SCK, MOSI, CS, and MISO at the module during a known transfer. Also check
+  for unexpected activity when the bus is idle; a multimeter cannot show pulses.
+- Read CHIP_ID from a microcontroller with push-pull GPIO to confirm the module
+  itself works.
+
+After confirming excessive pull-up loading, remove the relevant pull-ups for SPI
+or design suitable buffering for the carrier. Switching the same physical pins
+to GPIO bit-banging does not bypass external circuitry. If the module is later
+used over I2C, restore suitable SCL/SDA pull-ups and set CS and SA0 appropriately.
+
+### Trace initialization transfers
 
 To diagnose a failure after chip identification, append `--trace`:
 
@@ -160,13 +195,27 @@ driver reads it before returning the error and reading the register clears flags
 code field. The requested ACC_CONF value `0x28` is the valid 100 Hz normal-filter
 setting; this error alone does not establish why the device reported it.
 
-The SPI read callback waits 1 ms after the protocol-selection read at `0x7f`,
-including the reselection performed by Bosch's driver after soft reset. This is a
-conservative settling guard shared by probe and normal initialization, independent
-of trace output; it is not a specified 1 ms minimum in the datasheet. The driver
-also supplies post-write and sensor power-transition waits. Trace output adds time
-between transactions, so success with trace alone does not establish stable
-operation. Verify repeated initialization with trace disabled on the target.
+### Register reads immediately after soft reset
+
+`bmi160_set_sens_conf()` reads ACC_CONF and ACC_RANGE, changes only the fields that
+differ from the driver's defaults, and writes the result back. The configuration
+in this example equals those defaults, so the driver writes back exactly what it
+read. An unready read can therefore become an invalid configuration write.
+
+Initialization uses two guards before configuration. The SPI read callback waits
+1 ms after every selection read at `0x7f`, including reselection after soft reset.
+The 1 ms is empirical, not a datasheet minimum. Then `init_sensor()` polls ACC_CONF
+and ACC_RANGE until they read `28 03`, reselecting SPI and waiting 1 ms between
+attempts. After 50 unsuccessful checks it returns
+`Registers did not reach reset defaults` and `-13`, before writing configuration.
+The retry waits total about 50 ms; SPI calls, scheduling, and trace output add
+time, so this is an attempt limit rather than a wall-clock deadline. Transport
+failures return immediately. The driver also supplies post-write and sensor
+power-transition waits.
+
+Trace output changes timing, so success with trace alone does not establish
+stable operation. Verify repeated initialization with trace disabled on the
+target, including after power cycling.
 
 ## Third-party licensing and distribution
 
