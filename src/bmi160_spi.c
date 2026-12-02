@@ -95,6 +95,32 @@ static int8_t spi_write(uint8_t id, uint8_t reg, uint8_t *data, uint16_t length)
   return transfer(reg, data, length, 0);
 }
 
+static int probe_sensor(void) {
+  uint8_t discarded;
+  delay_ms(10);
+  int8_t result = spi_read(0, BMI160_SPI_COMM_TEST_ADDR | BMI160_SPI_RD_MASK, &discarded, 1);
+  if (result != BMI160_OK) {
+    fprintf(stderr, "SPI selection read failed: %d\n", result);
+    return EXIT_FAILURE;
+  }
+  delay_ms(1);
+  int exit_code = EXIT_SUCCESS;
+  for (unsigned int attempt = 0; attempt < 10; ++attempt) {
+    uint8_t chip_id = 0;
+    result = spi_read(0, BMI160_CHIP_ID_ADDR | BMI160_SPI_RD_MASK, &chip_id, 1);
+    if (result != BMI160_OK) {
+      fprintf(stderr, "CHIP_ID read %u failed: %d\n", attempt + 1, result);
+      return EXIT_FAILURE;
+    }
+    printf("CHIP_ID[%u] = 0x%02x (expected 0x%02x)\n", attempt + 1, chip_id, BMI160_CHIP_ID);
+    if (chip_id != BMI160_CHIP_ID) {
+      exit_code = EXIT_FAILURE;
+    }
+    delay_ms(10);
+  }
+  return exit_code;
+}
+
 static int8_t init_sensor(struct bmi160_dev *sensor) {
   *sensor = (struct bmi160_dev){
     .intf = BMI160_SPI_INTF,
@@ -161,10 +187,11 @@ static int wait_for_data(const struct bmi160_dev *sensor) {
 int main(int argc, char **argv) {
   unsigned long samples = 100;
   if (argc < 2 || argc > 3) {
-    fprintf(stderr, "Usage: %s /dev/spidevB.C [samples: 1..1000000]\n", argv[0]);
+    fprintf(stderr, "Usage: %s /dev/spidevB.C [samples: 1..1000000 | --probe]\n", argv[0]);
     return EXIT_FAILURE;
   }
-  if (argc == 3) {
+  int probe_only = argc == 3 && strcmp(argv[2], "--probe") == 0;
+  if (argc == 3 && !probe_only) {
     char *end;
     errno = 0;
     samples = strtoul(argv[2], &end, 10);
@@ -179,9 +206,14 @@ int main(int argc, char **argv) {
   }
   struct bmi160_dev sensor;
   int exit_code = EXIT_FAILURE;
+  if (probe_only) {
+    exit_code = probe_sensor();
+    goto done;
+  }
   int8_t result = init_sensor(&sensor);
   if (result != BMI160_OK) {
-    fprintf(stderr, "BMI160 initialization failed: %d (expected CHIP_ID 0xd1)\n", result);
+    fprintf(stderr, "BMI160 initialization failed: %d (last CHIP_ID=0x%02x, expected 0x%02x)\n",
+            result, sensor.chip_id, BMI160_CHIP_ID);
     goto done;
   }
   fprintf(stderr, "BMI160 0x%02x: SPI mode 0, 1 MHz; 100 Hz, +/-2 g, +/-2000 dps\n", sensor.chip_id);

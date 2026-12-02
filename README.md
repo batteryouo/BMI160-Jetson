@@ -125,6 +125,25 @@ readback, byte framing, signed sample decoding, timeouts, and transport/configur
 failures. Run it on Linux or WSL; it does not require an IMU. These checks do not
 verify Jetson pinmux, electrical timing, or physical hardware.
 
+## Diagnose chip identification failures
+
+To inspect received chip IDs without resetting or enabling the sensors, run:
+
+```sh
+sudo ./build/bmi160_spi /dev/spidev0.0 --probe
+```
+
+This mode uses the normal SPI mode 0 and 1 MHz settings, performs the SPI selection
+read, and prints ten CHIP_ID reads. It does not write sensor registers. Every read
+must return `0xd1` for a successful exit. Transfer failures are reported separately
+from unexpected chip IDs. The normal initialization error also includes the last
+chip ID retained by the driver; a failed transfer may leave that field at zero.
+
+Repeated `0x00` or `0xff` is a clue to investigate the bus, pin configuration,
+power, CS, and MISO connection; neither value alone identifies the cause. Confirm
+the module model and pin labels before changing wiring. A valid ID confirms chip
+identification but does not verify all sensor configuration or sample acquisition.
+
 ## Third-party licensing and distribution
 
 Bosch SensorAPI uses BSD-3-Clause. Keep its source headers and complete

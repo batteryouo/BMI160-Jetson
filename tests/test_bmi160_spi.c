@@ -13,6 +13,7 @@
 static uint8_t registers[128];
 static unsigned int resets;
 static unsigned int selections;
+static unsigned int writes;
 static uint32_t elapsed_ms;
 static uint32_t reset_ms;
 static int selected;
@@ -41,6 +42,7 @@ static void reset_registers(void) {
 static void reset_fixture(void) {
   resets = 0;
   selections = 0;
+  writes = 0;
   elapsed_ms = 0;
   reset_ms = 0;
   fail_transfer = 0;
@@ -136,6 +138,7 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
       registers[0x1b] = 0;
     }
   } else {
+    ++writes;
     CHECK(message->len == 2);
     if (reg == 0x7e && tx[1] == 0xb6) {
       ++resets;
@@ -158,6 +161,20 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
 
 int main(void) {
   struct bmi160_dev sensor;
+  reset_fixture();
+  char *probe_args[] = {"bmi160_spi", "/dev/fake-spi", "--probe"};
+  CHECK(example_main(3, probe_args) == EXIT_SUCCESS);
+  CHECK(resets == 0 && selections == 1 && writes == 0 && closed == 1);
+  CHECK(spi_fd == -1);
+  reset_fixture();
+  chip_id = 0xff;
+  reset_registers();
+  CHECK(probe_sensor() == EXIT_FAILURE);
+  CHECK(resets == 0 && writes == 0);
+  reset_fixture();
+  fail_transfer = 1;
+  CHECK(probe_sensor() == EXIT_FAILURE);
+  CHECK(writes == 0);
   reset_fixture();
   CHECK(open_spi("/dev/fake-spi") == 0);
   CHECK(init_sensor(&sensor) == BMI160_OK);
