@@ -12,11 +12,30 @@
 #include "bmi160.h"
 
 #define SPI_SPEED_HZ UINT32_C(1000000)
-#define MAX_REGISTER_BYTES 32
-#define DATA_READY_MASK UINT8_C(0xc0)
+#define FIFO_CAPACITY 1024
+#define MAX_REGISTER_BYTES FIFO_CAPACITY
 #define ACC_CONF_RESET UINT8_C(0x28)
 #define ACC_RANGE_RESET UINT8_C(0x03)
 #define RESET_READY_ATTEMPTS 50
+/* Header mode with gyroscope and accelerometer frames; sensortime frames stay disabled. */
+#define FIFO_CONFIG_1_VALUE (BMI160_FIFO_HEAD_ENABLE | BMI160_FIFO_G_A_ENABLE)
+#define FIFO_GA_FRAME_BYTES (1 + BMI160_FIFO_GA_LENGTH)
+/* At 100 Hz the FIFO holds about 780 ms of frames, so 50 ms polling leaves a wide margin. */
+#define FIFO_POLL_MS 50
+#define FIFO_STALL_POLLS 10
+
+struct imu_sample {
+  int16_t ax, ay, az, gx, gy, gz;
+};
+
+struct fifo_batch {
+  struct imu_sample samples[FIFO_CAPACITY / FIFO_GA_FRAME_BYTES];
+  size_t count;
+  unsigned int skipped_frames;
+  /* The sensor reports 0xff when 255 or more frames were lost. */
+  int skip_count_saturated;
+  unsigned int single_sensor_frames;
+};
 
 /* The upstream callbacks have no context pointer; this example owns one device. */
 static int spi_fd = -1;
@@ -165,6 +184,25 @@ static int8_t wait_for_reset_defaults(const struct bmi160_dev *sensor) {
   return BMI160_E_INVALID_CONFIG;
 }
 
+/* Flushes after enabling so the first frames come from the configured, running sensors. */
+static int8_t start_fifo(const struct bmi160_dev *sensor) {
+  uint8_t config = FIFO_CONFIG_1_VALUE;
+  int8_t result = bmi160_set_regs(BMI160_FIFO_CONFIG_1_ADDR, &config, 1, sensor);
+  if (result != BMI160_OK) {
+    return result;
+  }
+  result = bmi160_get_regs(BMI160_FIFO_CONFIG_1_ADDR, &config, 1, sensor);
+  if (result != BMI160_OK) {
+    return result;
+  }
+  if (config != FIFO_CONFIG_1_VALUE) {
+    fprintf(stderr, "FIFO configuration readback failed: FIFO_CONFIG_1=0x%02x (expected 0x%02x)\n",
+            config, FIFO_CONFIG_1_VALUE);
+    return BMI160_E_INVALID_CONFIG;
+  }
+  return bmi160_set_fifo_flush(sensor);
+}
+
 static int8_t init_sensor(struct bmi160_dev *sensor) {
   *sensor = (struct bmi160_dev){
     .intf = BMI160_SPI_INTF,
@@ -224,24 +262,130 @@ static int8_t init_sensor(struct bmi160_dev *sensor) {
     fprintf(stderr, "Sensor configuration readback failed\n");
     return BMI160_E_INVALID_CONFIG;
   }
-  return BMI160_OK;
+  result = start_fifo(sensor);
+  if (result != BMI160_OK) {
+    fprintf(stderr, "Initialization stage failed: FIFO setup\n");
+  }
+  return result;
 }
 
-static int wait_for_data(const struct bmi160_dev *sensor) {
-  for (unsigned int attempt = 0; attempt < 200; ++attempt) {
-    uint8_t status;
-    int8_t result = bmi160_get_regs(BMI160_STATUS_ADDR, &status, 1, sensor);
-    if (result != BMI160_OK) {
-      fprintf(stderr, "Reading data-ready status failed: %d\n", result);
+static int16_t read_le16(const uint8_t *bytes) {
+  return (int16_t)(uint16_t)(bytes[0] | (bytes[1] << 8));
+}
+
+/* Parses complete header-mode FIFO frames. Returns -1 for an unrecognized frame header. */
+static int parse_fifo(const uint8_t *data, size_t length, struct fifo_batch *batch) {
+  memset(batch, 0, sizeof(*batch));
+  size_t index = 0;
+  while (index < length) {
+    uint8_t header = data[index] & BMI160_FIFO_TAG_INTR_MASK;
+    size_t payload;
+    switch (header) {
+    case BMI160_FIFO_HEAD_G_A:
+      payload = BMI160_FIFO_GA_LENGTH;
+      break;
+    case BMI160_FIFO_HEAD_A:
+    case BMI160_FIFO_HEAD_G:
+      payload = BMI160_FIFO_A_LENGTH;
+      break;
+    case BMI160_FIFO_HEAD_SKIP_FRAME:
+    case BMI160_FIFO_HEAD_INPUT_CONFIG:
+      payload = 1;
+      break;
+    case BMI160_FIFO_HEAD_SENSOR_TIME:
+      payload = 3;
+      break;
+    case BMI160_FIFO_HEAD_OVER_READ:
+      return 0;
+    default:
+      fprintf(stderr, "Unknown FIFO frame header 0x%02x at byte %zu\n", data[index], index);
       return -1;
     }
-    if ((status & DATA_READY_MASK) == DATA_READY_MASK) {
+    if (index + 1 + payload > length) {
+      /* A read can end inside a frame, for example when a skip frame is inserted after the
+       * fill level was read; the sensor delivers that frame again on the next read. */
       return 0;
     }
-    delay_ms(1);
+    const uint8_t *frame = data + index + 1;
+    if (header == BMI160_FIFO_HEAD_G_A) {
+      batch->samples[batch->count++] = (struct imu_sample){
+        .gx = read_le16(frame), .gy = read_le16(frame + 2), .gz = read_le16(frame + 4),
+        .ax = read_le16(frame + 6), .ay = read_le16(frame + 8), .az = read_le16(frame + 10)
+      };
+    } else if (header == BMI160_FIFO_HEAD_SKIP_FRAME) {
+      batch->skipped_frames += frame[0];
+      batch->skip_count_saturated |= frame[0] == UINT8_MAX;
+    } else if (header == BMI160_FIFO_HEAD_A || header == BMI160_FIFO_HEAD_G) {
+      ++batch->single_sensor_frames;
+    }
+    index += 1 + payload;
   }
-  fprintf(stderr, "Timed out waiting for accelerometer and gyroscope data\n");
-  return -1;
+  return 0;
+}
+
+static int8_t read_fifo(const struct bmi160_dev *sensor, uint8_t *buffer, uint16_t *length) {
+  uint8_t counter[2];
+  int8_t result = bmi160_get_regs(BMI160_FIFO_LENGTH_ADDR, counter, sizeof(counter), sensor);
+  if (result != BMI160_OK) {
+    return result;
+  }
+  *length = (uint16_t)(counter[0] | ((counter[1] & BMI160_FIFO_BYTE_COUNTER_MASK) << 8));
+  if (*length > FIFO_CAPACITY) {
+    fprintf(stderr, "FIFO length %u exceeds capacity %d\n", *length, FIFO_CAPACITY);
+    return BMI160_E_OUT_OF_RANGE;
+  }
+  if (*length == 0) {
+    return BMI160_OK;
+  }
+  return bmi160_get_regs(BMI160_FIFO_DATA_ADDR, buffer, *length, sensor);
+}
+
+/* Writes CSV rows for samples drained from the FIFO. Returns 0 after `samples` rows. */
+static int stream_samples(const struct bmi160_dev *sensor, unsigned long samples, FILE *out) {
+  uint8_t fifo[FIFO_CAPACITY];
+  struct fifo_batch batch;
+  unsigned long sample = 0;
+  unsigned int idle_polls = 0;
+  fputs("sample,ax_raw,ay_raw,az_raw,gx_raw,gy_raw,gz_raw,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps\n", out);
+  while (sample < samples) {
+    delay_ms(FIFO_POLL_MS);
+    uint16_t length = 0;
+    int8_t result = read_fifo(sensor, fifo, &length);
+    if (result != BMI160_OK) {
+      fprintf(stderr, "Reading FIFO failed: %d\n", result);
+      return -1;
+    }
+    if (parse_fifo(fifo, length, &batch) < 0) {
+      return -1;
+    }
+    if (batch.skipped_frames > 0) {
+      fprintf(stderr, "FIFO overflowed: %s%u frames lost before sample %lu\n",
+              batch.skip_count_saturated ? "at least " : "", batch.skipped_frames, sample);
+    }
+    if (batch.single_sensor_frames > 0) {
+      fprintf(stderr, "Discarded %u single-sensor FIFO frames\n", batch.single_sensor_frames);
+    }
+    if (batch.count == 0) {
+      if (++idle_polls >= FIFO_STALL_POLLS) {
+        fprintf(stderr, "No FIFO data for %d ms\n", FIFO_STALL_POLLS * FIFO_POLL_MS);
+        return -1;
+      }
+      continue;
+    }
+    idle_polls = 0;
+    for (size_t i = 0; i < batch.count && sample < samples; ++i, ++sample) {
+      const struct imu_sample *s = &batch.samples[i];
+      fprintf(out, "%lu,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+              sample, s->ax, s->ay, s->az, s->gx, s->gy, s->gz,
+              s->ax / 16384.0, s->ay / 16384.0, s->az / 16384.0,
+              s->gx / 16.4, s->gy / 16.4, s->gz / 16.4);
+    }
+    if (ferror(out)) {
+      fprintf(stderr, "Writing samples failed\n");
+      return -1;
+    }
+  }
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -281,27 +425,10 @@ int main(int argc, char **argv) {
     goto done;
   }
   trace_spi = 0;
-  fprintf(stderr, "BMI160 0x%02x: SPI mode 0, 1 MHz; 100 Hz, +/-2 g, +/-2000 dps\n", sensor.chip_id);
-  puts("sample,ax_raw,ay_raw,az_raw,gx_raw,gy_raw,gz_raw,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps");
-  for (unsigned long sample = 0; sample < samples; ++sample) {
-    struct bmi160_sensor_data accel = {0};
-    struct bmi160_sensor_data gyro = {0};
-    if (wait_for_data(&sensor) < 0) {
-      goto done;
-    }
-    result = bmi160_get_sensor_data(BMI160_BOTH_ACCEL_AND_GYRO, &accel, &gyro, &sensor);
-    if (result != BMI160_OK) {
-      fprintf(stderr, "Reading sensor data failed: %d\n", result);
-      goto done;
-    }
-    printf("%lu,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
-           sample, accel.x, accel.y, accel.z, gyro.x, gyro.y, gyro.z,
-           accel.x / 16384.0, accel.y / 16384.0, accel.z / 16384.0,
-           gyro.x / 16.4, gyro.y / 16.4, gyro.z / 16.4);
-    if (ferror(stdout)) {
-      fprintf(stderr, "Writing samples failed\n");
-      goto done;
-    }
+  fprintf(stderr, "BMI160 0x%02x: SPI mode 0, 1 MHz; 100 Hz, +/-2 g, +/-2000 dps; FIFO\n",
+          sensor.chip_id);
+  if (stream_samples(&sensor, samples, stdout) < 0) {
+    goto done;
   }
   exit_code = EXIT_SUCCESS;
 done:
