@@ -1,0 +1,140 @@
+# BMI160 on Jetson Orin Nano
+
+A minimal C11 Linux example that initializes one BMI160 over hardware SPI and
+prints accelerometer and gyroscope samples. The application is in
+[`src/bmi160_spi.c`](src/bmi160_spi.c); Bosch's C driver is kept unchanged in
+[`third_party/BMI160_SensorAPI`](third_party/BMI160_SensorAPI).
+
+## Wiring
+
+For the NVIDIA Orin Nano developer kit carrier, use these **physical 40-pin header
+numbers**, not GPIO line offsets or BCM numbers. Check the pinout for a different
+carrier before connecting it.
+
+| Jetson header | BMI160 primary interface |
+| --- | --- |
+| Pin 19, MOSI | SDI / SDA / SDx |
+| Pin 21, MISO | SDO / SA0 |
+| Pin 23, SCK | SCK / SCL / SCx |
+| Pin 24, CS0 | CS / CSB |
+| Pin 6, GND | GND |
+| Pin 1, 3.3 V | VDD and VDDIO, or a breakout's verified 3.3 V supply input |
+
+Power off before wiring. Use 3.3 V logic. Check your breakout's schematic and
+regulator/level-shifter requirements before connecting its supply; do not apply
+5 V to the BMI160 chip or Jetson signal pins. Some I2C-only breakouts tie CS high
+or do not expose SDO; those need hardware changes before they can use SPI.
+Leave INT1 and INT2 unconnected for this polling example.
+
+NVIDIA's [pin definitions](https://github.com/NVIDIA/jetson-gpio/blob/master/lib/python/Jetson/GPIO/gpio_pin_data.py)
+identify these signal pins; use the
+[carrier board specification](https://docs.nvidia.com/jetson/orin-nano-devkit/user-guide/latest/hardware_layout.html#pin-expansion-header)
+for electrical details.
+
+## Enable hardware SPI on Jetson
+
+Run on the Jetson:
+
+```sh
+sudo /opt/nvidia/jetson-io/jetson-io.py
+```
+
+Select the 40-pin header, configure its pins manually, and enable SPI with the
+MOSI/MISO/SCK/CS0 pins listed above. Save and reboot. Menu/controller names depend
+on the JetPack release. These pins must be assigned to the SPI peripheral.
+The application uses Linux `spidev`; it does not toggle GPIO lines in software.
+
+After reboot, inspect the available devices and their controller paths:
+
+```sh
+ls -l /dev/spidev*
+ls -l /sys/class/spidev/
+readlink -f /sys/class/spidev/spidev*/device
+```
+
+Match the device's controller and CS index against your Jetson-IO/device-tree
+configuration. Header labels and Linux bus numbering can differ. Pass the matching
+device path to the application; `/dev/spidev0.0` below is only an example. A missing
+node requires fixing the pinmux/device-tree/driver configuration first. Creating
+a device file manually does not enable a controller.
+
+See NVIDIA's [Jetson-IO guide](https://docs.nvidia.com/jetson/archives/r36.4.4/DeveloperGuide/HR/ConfiguringTheJetsonExpansionHeaders.html)
+and the Linux [spidev interface](https://docs.kernel.org/spi/spidev.html).
+
+## Build and run
+
+On Jetson Linux, install the compiler and CMake if needed:
+
+```sh
+sudo apt install build-essential cmake
+cmake -S . -B build
+cmake --build build
+cmake -E chdir build ctest --output-on-failure
+./build/bmi160_spi /dev/spidev0.0 100
+```
+
+Use `sudo ./build/bmi160_spi /dev/spidev0.0 100` if the device permissions require
+it. The optional sample count defaults to 100. CSV samples go to standard output;
+diagnostics go to standard error, so samples can be redirected to a file.
+
+To build without CMake:
+
+```sh
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
+  -Ithird_party/BMI160_SensorAPI src/bmi160_spi.c \
+  third_party/BMI160_SensorAPI/bmi160.c -lm -o bmi160_spi
+```
+
+## Initialization and data
+
+The default configuration is four-wire SPI mode 0, 8-bit words, MSB first, and a
+1 MHz bus. Both sensors run at 100 Hz with normal filtering; the ranges are
++/-2 g and +/-2000 degrees/s.
+
+`init_sensor()` waits for power-up, then uses Bosch's `bmi160_init()` to select SPI,
+verify CHIP_ID `0xd1`, soft-reset, and select SPI again. It configures both sensors
+in normal mode through `bmi160_set_sens_conf()`, including the driver's startup
+delays, then checks ERR_REG, PMU_STATUS, and configuration readback. The sample loop
+waits for both data-ready flags with a bounded polling loop and reads six axes in
+one burst. SPI address and data stay within one chip-select assertion.
+
+Initialization is needed after power loss or reset because the sensors start in
+suspend. This example also resets the device whenever the program starts, so it
+must have exclusive ownership. It does not perform offset calibration, self-test,
+NVM programming, or orientation estimation. Acceleration includes gravity.
+
+CSV contains signed raw values, acceleration in g, and angular velocity in
+degrees/s. Conversion divisors are 16384 LSB/g and 16.4 LSB/(degrees/s), tied to
+the configured ranges; update conversions and readback expectations if ranges
+change. These values are in the sensor's axes.
+
+Polling on Linux does not guarantee capturing every 100 Hz sample, and matching
+data-ready flags does not establish exact time alignment between sensors.
+For continuous acquisition with timing requirements, use FIFO, sensor timestamps,
+and an interrupt input. This example supports one device per process, with a
+32-byte register-transfer limit sufficient for initialization and direct samples.
+Exiting closes `spidev` and leaves the powered sensor running.
+
+Register/protocol details: Bosch [BMI160 datasheet](https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bmi160-ds000.pdf).
+
+## Validation
+
+CTest uses a simulated SPI device through wrapped Linux system calls. It checks
+chip identification, reset and SPI reselection, startup waits, configuration
+readback, byte framing, signed sample decoding, timeouts, and transport/configuration
+failures. Run it on Linux or WSL; it does not require an IMU. These checks do not
+verify Jetson pinmux, electrical timing, or physical hardware.
+
+## Third-party licensing and distribution
+
+Bosch SensorAPI uses BSD-3-Clause. Keep its source headers and complete
+[`LICENSE`](third_party/BMI160_SensorAPI/LICENSE). Source and binary distribution
+requirements and the pinned upstream revision are recorded in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). The upstream repository is
+archived; dependency updates require deliberate review.
+
+For binary packaging, `cmake --install build --prefix <destination>` installs the
+executable, Bosch license, and third-party notices together. If packaging the
+executable by another method, include the license and notices with the delivered
+materials. Keep those files in container/device firmware distribution packages too.
+This third-party license does not choose a license for the project's own code.

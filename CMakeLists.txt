@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.16)
+project(bmi160_jetson LANGUAGES C)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "This example requires Linux spidev. Build on Jetson or in Linux/WSL.")
+endif()
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+add_library(bmi160 STATIC third_party/BMI160_SensorAPI/bmi160.c)
+target_include_directories(bmi160 PUBLIC third_party/BMI160_SensorAPI)
+target_link_libraries(bmi160 PUBLIC m)
+add_executable(bmi160_spi src/bmi160_spi.c)
+target_link_libraries(bmi160_spi PRIVATE bmi160)
+target_compile_options(bmi160_spi PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(test_bmi160_spi tests/test_bmi160_spi.c)
+  target_link_libraries(test_bmi160_spi PRIVATE bmi160)
+  target_compile_options(test_bmi160_spi PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_options(test_bmi160_spi PRIVATE
+    -Wl,--wrap=ioctl -Wl,--wrap=nanosleep -Wl,--wrap=open -Wl,--wrap=close)
+  add_test(NAME spi_initialization_and_reads COMMAND test_bmi160_spi)
+endif()
+
+install(TARGETS bmi160_spi RUNTIME DESTINATION bin)
+install(FILES third_party/BMI160_SensorAPI/LICENSE
+  DESTINATION share/licenses/bmi160-jetson/BMI160_SensorAPI)
+install(FILES THIRD_PARTY_NOTICES.md DESTINATION share/doc/bmi160-jetson)
