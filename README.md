@@ -24,7 +24,7 @@ Power off before wiring. Use 3.3 V logic. Check your breakout's schematic and
 regulator/level-shifter requirements before connecting its supply; do not apply
 5 V to the BMI160 chip or Jetson signal pins. Some I2C-only breakouts tie CS high
 or do not expose SDO; those need hardware changes before they can use SPI.
-Leave INT1 and INT2 unconnected for this polling example.
+Leave INT1 and INT2 unconnected; this example reads the FIFO on a timer.
 
 NVIDIA's [pin definitions](https://github.com/NVIDIA/jetson-gpio/blob/master/lib/python/Jetson/GPIO/gpio_pin_data.py)
 identify these signal pins; use the
@@ -96,9 +96,11 @@ verify CHIP_ID `0xd1`, soft-reset, and select SPI again. It then polls until ACC
 and ACC_RANGE read their reset values `28 03`, reselecting SPI between attempts and
 giving up after 50 unsuccessful checks. It configures both sensors
 in normal mode through `bmi160_set_sens_conf()`, including the driver's startup
-delays, then checks ERR_REG, PMU_STATUS, and configuration readback. The sample loop
-waits for both data-ready flags with a bounded polling loop and reads six axes in
-one burst. SPI address and data stay within one chip-select assertion.
+delays, then checks ERR_REG, PMU_STATUS, and configuration readback. Finally it
+enables the FIFO in header mode with gyroscope and accelerometer frames
+(FIFO_CONFIG_1 `0xd0`), verifies the setting, and flushes the FIFO so the first
+frames come from the configured sensors. SPI address and data stay within one
+chip-select assertion.
 
 Initialization is needed after power loss or reset because the sensors start in
 suspend. This example also resets the device whenever the program starts, so it
@@ -110,12 +112,42 @@ degrees/s. Conversion divisors are 16384 LSB/g and 16.4 LSB/(degrees/s), tied to
 the configured ranges; update conversions and readback expectations if ranges
 change. These values are in the sensor's axes.
 
-Polling on Linux does not guarantee capturing every 100 Hz sample, and matching
-data-ready flags does not establish exact time alignment between sensors.
-For continuous acquisition with timing requirements, use FIFO, sensor timestamps,
-and an interrupt input. This example supports one device per process, with a
-32-byte register-transfer limit sufficient for initialization and direct samples.
-Exiting closes `spidev` and leaves the powered sensor running.
+This example supports one device per process. A single register transfer is
+limited to 1024 bytes, enough to drain a full FIFO; the Linux `spidev` default
+buffer is 4096 bytes. Exiting closes `spidev` and leaves the powered sensor running.
+
+### FIFO streaming
+
+The sensor stores each 100 Hz sample as a 13-byte frame (header, gyroscope x/y/z,
+accelerometer x/y/z) in its 1024-byte FIFO, which holds about 780 ms of data. Every
+50 ms the program reads the FIFO fill level and then the filled bytes in one burst,
+parses the frames, and writes one CSV row per gyroscope+accelerometer frame. Because
+the sensor buffers between reads, a late wake-up from the Linux scheduler does not
+lose samples as long as it is shorter than the FIFO capacity. No interrupt pin is
+needed.
+
+The parser also handles control frames:
+
+- A skip frame means the FIFO overflowed: the sensor overwrote the oldest frames
+  and reports how many at the start of the next read, up to 255. The program prints
+  `FIFO overflowed: N frames lost before sample K`, or `at least 255` when the count
+  is saturated, and continues, so rows after that point are no longer one per 10 ms
+  of sensor time.
+- Frames holding only one sensor are counted and discarded with a warning. They are
+  not expected while both sensors run at the same rate.
+- Sensortime and input-configuration frames are skipped. Sensortime frames are
+  disabled, so CSV rows carry a sample index rather than sensor timestamps; with no
+  overflow, row `n` is nominally `n * 10 ms` after the FIFO flush.
+- A read can end partway through a frame, for example when a skip frame was
+  inserted after the fill level was read. The program keeps the complete frames
+  and leaves the partial one, which the sensor delivers again on the next read.
+- An unknown header stops the program.
+
+If ten consecutive reads (500 ms) return no complete frame, the program stops with
+`No FIFO data for 500 ms`. This catches a stalled or reset sensor and a disconnected
+MISO line on a breakout without an SDO pull-up, which reads as an empty FIFO
+through the Jetson's pull-down. With a pull-up, the fill level reads as 2047 and
+the program stops with `FIFO length 2047 exceeds capacity 1024`.
 
 Register/protocol details: Bosch [BMI160 datasheet](https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bmi160-ds000.pdf).
 
@@ -124,8 +156,9 @@ Register/protocol details: Bosch [BMI160 datasheet](https://www.bosch-sensortec.
 CTest uses a simulated SPI device through wrapped Linux system calls. It checks
 chip identification, reset and SPI reselection, startup waits, waiting for reset
 defaults when the sensor settles slowly or never, configuration
-readback, byte framing, signed sample decoding, timeouts, and transport/configuration
-failures. Run it on Linux or WSL; it does not require an IMU. These checks do not
+readback, FIFO setup, FIFO streaming with a simulated 100 Hz sensor (including
+overflow and a stalled FIFO), frame parsing with signed values and control frames,
+timeouts, and transport/configuration failures. Run it on Linux or WSL; it does not require an IMU. These checks do not
 verify Jetson pinmux, electrical timing, or physical hardware.
 
 ## Diagnose chip identification failures
@@ -187,7 +220,7 @@ sudo ./build/bmi160_spi /dev/spidev0.0 1 --trace
 
 The trace writes each successful initialization SPI transaction's transmitted and
 received bytes to standard error, including the register address byte. It stops
-after successful initialization to avoid logging every data-ready poll and sample.
+after successful initialization to avoid logging every FIFO read.
 It also works with `--probe`. A configuration failure prints the register readback
 while retaining the original error result. Trace the first ERR_REG read: the
 driver reads it before returning the error and reading the register clears flags.
