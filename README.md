@@ -160,6 +160,14 @@ driver reads it before returning the error and reading the register clears flags
 code field. The requested ACC_CONF value `0x28` is the valid 100 Hz normal-filter
 setting; this error alone does not establish why the device reported it.
 
+The SPI read callback waits 1 ms after the protocol-selection read at `0x7f`,
+including the reselection performed by Bosch's driver after soft reset. This is a
+conservative settling guard shared by probe and normal initialization, independent
+of trace output; it is not a specified 1 ms minimum in the datasheet. The driver
+also supplies post-write and sensor power-transition waits. Trace output adds time
+between transactions, so success with trace alone does not establish stable
+operation. Verify repeated initialization with trace disabled on the target.
+
 ## Third-party licensing and distribution
 
 Bosch SensorAPI uses BSD-3-Clause. Keep its source headers and complete

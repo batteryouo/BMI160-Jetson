@@ -99,7 +99,12 @@ static int8_t transfer(uint8_t reg, uint8_t *data, uint16_t length, int reading)
 
 static int8_t spi_read(uint8_t id, uint8_t reg, uint8_t *data, uint16_t length) {
   (void)id;
-  return transfer(reg, data, length, 1);
+  int8_t result = transfer(reg, data, length, 1);
+  if (result == BMI160_OK && reg == (BMI160_SPI_COMM_TEST_ADDR | BMI160_SPI_RD_MASK)) {
+    /* Allow SPI selection to settle, including reselection after soft reset. */
+    delay_ms(1);
+  }
+  return result;
 }
 
 static int8_t spi_write(uint8_t id, uint8_t reg, uint8_t *data, uint16_t length) {
@@ -115,7 +120,6 @@ static int probe_sensor(void) {
     fprintf(stderr, "SPI selection read failed: %d\n", result);
     return EXIT_FAILURE;
   }
-  delay_ms(1);
   int exit_code = EXIT_SUCCESS;
   for (unsigned int attempt = 0; attempt < 10; ++attempt) {
     uint8_t chip_id = 0;

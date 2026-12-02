@@ -16,6 +16,7 @@ static unsigned int selections;
 static unsigned int writes;
 static uint32_t elapsed_ms;
 static uint32_t reset_ms;
+static uint32_t selection_ms;
 static int selected;
 static int fail_transfer;
 static int short_transfer;
@@ -46,6 +47,7 @@ static void reset_fixture(void) {
   writes = 0;
   elapsed_ms = 0;
   reset_ms = 0;
+  selection_ms = 0;
   fail_transfer = 0;
   short_transfer = 0;
   fail_configuration = 0;
@@ -121,10 +123,14 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
   if (reading && reg == 0x7f) {
     CHECK(elapsed_ms >= reset_ms + 1);
     selected = 1;
+    selection_ms = elapsed_ms;
     ++selections;
     return (int)message->len;
   }
   CHECK(selected);
+  if (reading && selections > 1 && elapsed_ms < selection_ms + 1) {
+    return (int)message->len;
+  }
   if (elapsed_ms >= accel_ready_ms) {
     registers[0x03] |= 0x10;
   }
