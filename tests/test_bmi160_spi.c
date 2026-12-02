@@ -17,6 +17,7 @@ static unsigned int writes;
 static uint32_t elapsed_ms;
 static uint32_t reset_ms;
 static uint32_t selection_ms;
+static uint32_t reset_settle_ms;
 static int selected;
 static int fail_transfer;
 static int short_transfer;
@@ -48,6 +49,7 @@ static void reset_fixture(void) {
   elapsed_ms = 0;
   reset_ms = 0;
   selection_ms = 0;
+  reset_settle_ms = 0;
   fail_transfer = 0;
   short_transfer = 0;
   fail_configuration = 0;
@@ -128,7 +130,8 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
     return (int)message->len;
   }
   CHECK(selected);
-  if (reading && selections > 1 && elapsed_ms < selection_ms + 1) {
+  if (reading && ((selections > 1 && elapsed_ms < selection_ms + 1) ||
+                  (resets > 0 && elapsed_ms < reset_ms + reset_settle_ms))) {
     return (int)message->len;
   }
   if (elapsed_ms >= accel_ready_ms) {
@@ -228,6 +231,15 @@ int main(void) {
   reset_fixture();
   short_transfer = 1;
   CHECK(init_sensor(&sensor) != BMI160_OK);
+  reset_fixture();
+  reset_settle_ms = 10;
+  CHECK(init_sensor(&sensor) == BMI160_OK);
+  CHECK(resets == 1 && selections > 2);
+  CHECK(registers[0x40] == 0x28 && registers[0x41] == 0x03);
+  reset_fixture();
+  reset_settle_ms = 1000;
+  CHECK(init_sensor(&sensor) == BMI160_E_INVALID_CONFIG);
+  CHECK(resets == 1 && writes == 1);
   reset_fixture();
   ignore_power = 1;
   CHECK(init_sensor(&sensor) == BMI160_E_INVALID_CONFIG);

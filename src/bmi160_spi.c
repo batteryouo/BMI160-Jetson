@@ -14,6 +14,9 @@
 #define SPI_SPEED_HZ UINT32_C(1000000)
 #define MAX_REGISTER_BYTES 32
 #define DATA_READY_MASK UINT8_C(0xc0)
+#define ACC_CONF_RESET UINT8_C(0x28)
+#define ACC_RANGE_RESET UINT8_C(0x03)
+#define RESET_READY_ATTEMPTS 50
 
 /* The upstream callbacks have no context pointer; this example owns one device. */
 static int spi_fd = -1;
@@ -137,6 +140,31 @@ static int probe_sensor(void) {
   return exit_code;
 }
 
+/* The driver preserves fields matching its cached defaults, so an unready read must not
+ * become the configuration written back to the device. */
+static int8_t wait_for_reset_defaults(const struct bmi160_dev *sensor) {
+  uint8_t defaults[2] = {0};
+  for (unsigned int attempt = 0; attempt < RESET_READY_ATTEMPTS; ++attempt) {
+    int8_t result = bmi160_get_regs(BMI160_ACCEL_CONFIG_ADDR, defaults, sizeof(defaults), sensor);
+    if (result != BMI160_OK) {
+      return result;
+    }
+    if (defaults[0] == ACC_CONF_RESET && defaults[1] == ACC_RANGE_RESET) {
+      return BMI160_OK;
+    }
+    /* A selection read issued while the sensor restarts may not take effect; reselecting is
+     * harmless, and spi_read waits after it, which paces this loop. */
+    uint8_t discarded;
+    result = bmi160_get_regs(BMI160_SPI_COMM_TEST_ADDR, &discarded, 1, sensor);
+    if (result != BMI160_OK) {
+      return result;
+    }
+  }
+  fprintf(stderr, "Registers did not reach reset defaults: ACC_CONF=0x%02x ACC_RANGE=0x%02x "
+          "(expected 28 03)\n", defaults[0], defaults[1]);
+  return BMI160_E_INVALID_CONFIG;
+}
+
 static int8_t init_sensor(struct bmi160_dev *sensor) {
   *sensor = (struct bmi160_dev){
     .intf = BMI160_SPI_INTF,
@@ -148,6 +176,11 @@ static int8_t init_sensor(struct bmi160_dev *sensor) {
   int8_t result = bmi160_init(sensor);
   if (result != BMI160_OK) {
     fprintf(stderr, "Initialization stage failed: chip identification or soft reset\n");
+    return result;
+  }
+  result = wait_for_reset_defaults(sensor);
+  if (result != BMI160_OK) {
+    fprintf(stderr, "Initialization stage failed: waiting for reset defaults\n");
     return result;
   }
   sensor->accel_cfg.odr = BMI160_ACCEL_ODR_100HZ;
